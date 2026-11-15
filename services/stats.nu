@@ -8,8 +8,11 @@
 # fold in Nushell that cost about 4 ms an event and grew dearer through the
 # day; an insert costs a few microseconds and a summary a few milliseconds,
 # however busy the day. The store stays the only truth: the tables are a
-# cache, dropped and filled again from the first frame each time the service
-# starts, from 32 days back.
+# cache of the last week, dropped and filled again each time the service
+# starts. Each closed day is written once as a summary frame,
+# `webstat-day.<site>.<day>` (ttl last:1, written again if a late hit
+# changes it), and the history is read from those, so it reaches back as far
+# as the summaries do while a restart only reads eight days of events.
 #
 # It reads the store in batches with `.cat --after <cursor>`, never through a
 # live subscription, which a burst of hits overran when this was an xs actor
@@ -19,8 +22,8 @@
 #
 # What counts: the day comes from the frame's meta (set by the server in
 # Copenhagen time), and a site's today is the latest day it has events for.
-# Rows older than 31 days before a site's today are deleted; the history
-# shows 30 days. A page view whose `from` is the front page is a front page
+# Rows older than 7 days before a site's today are deleted; the dashboard
+# shows the 30 newest summaries. A page view whose `from` is the front page is a front page
 # click, and the reading of that view (read events and leave by the same
 # view id) is counted per article as what the teaser led to.
 use ($HERE | path join "attention.nu") *
@@ -158,10 +161,11 @@ def leaves [site: string, day: string]: nothing -> list {
   | each {|l| {view: $l.view, path: $l.path, seconds: $l.seconds} | merge ($l.extra | default "{}" | from json) }
 }
 
-# The last 30 closed days of a site, newest first.
+# Every closed day of a site still in the cache, newest first: the daily
+# summaries are made from these.
 def history [site: string, day: string]: nothing -> list {
   let p = {s: $site, d: $day}
-  let days = (q "select day, sum(kind = 'pageview') as views, count(distinct visitor) as visitors, sum(kind = 'click' and target is not null and target not like '/print/%') as clicks, sum(kind = 'click' and target like '/print/%') as prints, sum(kind = 'search' and qkey != '') as searches from ws_ev where site = :s and day < :d group by day order by day desc limit 30" $p)
+  let days = (q "select day, sum(kind = 'pageview') as views, count(distinct visitor) as visitors, sum(kind = 'click' and target is not null and target not like '/print/%') as clicks, sum(kind = 'click' and target like '/print/%') as prints, sum(kind = 'search' and qkey != '') as searches from ws_ev where site = :s and day < :d group by day order by day desc" $p)
   if ($days | is-empty) { return [] }
   let tops = (q "select day, path, n from (select day, path, count(*) as n, row_number() over (partition by day order by count(*) desc, min(rowid)) as r from ws_ev where site = :s and day < :d and kind = 'pageview' group by day, path) where r <= 5 order by day, r" $p | group-by day)
   $days | each {|r|
@@ -304,17 +308,27 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     let only = (open ($HERE | path join "config.nuon") | get sites | items {|id, s| {id: $id, only: ($s | get -o attention)} }
       | reduce -f {} {|r, acc| $acc | insert $r.id $r.only })
     setup
-    # Only the last 32 days are read: older rows would be deleted at once,
-    # and reading a year of frames made a restart take minutes.
-    mut cursor = (id-at (((date now | into int) // 1_000_000) - 32 * 86_400_000))
+    # The daily summaries already in the store: site -> day -> figures.
+    let stored = (try { .cat -T "webstat-day.*" } catch { [] } | each {|f| $f.meta | reject -o service_id })
+    mut summaries = ($stored | reduce -f {} {|m, acc| $acc | upsert $m.site (($acc | get -o $m.site | default {}) | upsert $m.day ($m | reject site)) })
+    # Without any, every closed day is summarized once from the raw events,
+    # read from the first frame. After that only the last eight days are
+    # read: the week a late hit may still change, and a day of margin.
+    let full = ($stored | is-empty)
+    mut cursor = (if $full { id-at 0 } else { id-at (((date now | into int) // 1_000_000) - 8 * 86_400_000) })
     mut live = false
     mut written = 0
     mut dirty: list<string> = []
-    # Per site: {day, rows} of the last history made, made again when the
-    # site's today moves or a late event lands on a closed day.
+    # Per site: {day, rows}, the history last made; dropped when a late
+    # event lands on a closed day, so it is made again.
     mut hist = {}
+    # Per site: the today of the last pass. A closed day is summarized only
+    # if it was within the week before it, so a day whose raw events were
+    # partly read or already deleted is never written over.
+    mut seen_day = {}
     mut outs = {}
     mut asked = false
+    mut pass = 0
     loop {
       # xs starts a service from the create that was there when the store
       # opened, and a create serve.nu appends while the server starts does
@@ -323,7 +337,8 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
       # it from the same create. A create appended while it runs does
       # replace it, so a service whose BUILD stamp is not the newest
       # create's appends that create once more, and xs swaps it in.
-      if not $asked and (newest-build) not-in [$BUILD ""] {
+      $pass += 1
+      if not $asked and ($pass mod 50) == 1 and (newest-build) not-in [$BUILD ""] {
         try { .cas (.last xs.service.webstat-stats.create).hash | .append xs.service.webstat-stats.create --ttl "last:1" | ignore }
         $asked = true
       }
@@ -334,10 +349,11 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
         # An id is made when a hit arrives and the frame is written a moment
         # later, so under a burst a frame with a smaller id can land after a
         # read has passed it, and `--after` would never see it (11 of 18,000
-        # in a test, 2026-11-15). Frames younger than two seconds are left
-        # for the next pass.
+        # in a test, 2026-11-15). Frames younger than a quarter of a second
+        # are left for the next pass; a frame is written within milliseconds
+        # of getting its id.
         let read = (.cat -T "webstat.*" --after $cursor --limit $BATCH)
-        let horizon = (id-at (((date now | into int) // 1_000_000) - 2000))
+        let horizon = (id-at (((date now | into int) // 1_000_000) - 250))
         let batch = ($read | where id < $horizon)
         for f in $batch {
           let r = (store $f)
@@ -352,23 +368,39 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
         # The first time it has caught up is the end of the replay.
         if $caught_up and not $live { $live = true }
         let now = ((date now | into int) // 1_000_000_000)
+        # Close the days each site has left behind: write their summaries,
+        # and drop raw rows older than the week a late hit may still reach.
+        for site in $dirty {
+          let day = (q "select max(day) as d from ws_ev where site = :s" {s: $site} | get 0.d)
+          let h = ($hist | get -o $site)
+          if $h == null or $h.day != $day {
+            let prev = ($seen_day | get -o $site)
+            let lowest = (if $prev != null { q "select date(:d, '-7 day') as d" {d: $prev} | get 0.d } else if $full { "0000" } else { q "select date(:d, '-7 day') as d" {d: $day} | get 0.d })
+            mut sm = ($summaries | get -o $site | default {})
+            for c in (history $site $day) {
+              if $c.day >= $lowest and ($sm | get -o $c.day) != $c {
+                "" | .append $"webstat-day.($site).($c.day)" --ttl "last:1" --meta ($c | insert site $site) | ignore
+                $sm = ($sm | upsert $c.day $c)
+              }
+            }
+            $summaries = ($summaries | upsert $site $sm)
+            q "delete from ws_ev where site = :s and day < date(:d, '-7 day')" {s: $site, d: $day} | ignore
+            q "delete from ws_seen where site = :s and day < date(:d, '-7 day')" {s: $site, d: $day} | ignore
+            $hist = ($hist | upsert $site {day: $day, rows: ($sm | values | sort-by day --reverse | first 30)})
+            $seen_day = ($seen_day | upsert $site $day)
+          }
+        }
         if $live and ($dirty | is-not-empty) and ($caught_up or $now - $written >= 1) {
           for site in $dirty {
-            let day = (q "select max(day) as d from ws_ev where site = :s" {s: $site} | get 0.d)
-            let h = ($hist | get -o $site)
-            let rows = (if $h != null and $h.day == $day { $h.rows } else {
-              q "delete from ws_ev where site = :s and day < date(:d, '-31 day')" {s: $site, d: $day} | ignore
-              q "delete from ws_seen where site = :s and day < date(:d, '-31 day')" {s: $site, d: $day} | ignore
-              history $site $day
-            })
-            $hist = ($hist | upsert $site {day: $day, rows: $rows})
-            $outs = ($outs | upsert $site (summarize $site $cursor $rows ($only | get -o $site)))
+            $outs = ($outs | upsert $site (summarize $site $cursor ($hist | get $site | get rows) ($only | get -o $site)))
           }
           "" | .append webstat-stats.out --ttl "last:1" --meta {updated: $cursor, seen: $cursor, sites: $outs} | ignore
           $dirty = []
           $written = $now
         }
-        if $caught_up { 1sec } else { 0sec }
+        # Caught up, it looks again five times a second, so a hit is on the
+        # dashboard about half a second after it arrived.
+        if $caught_up { 200ms } else { 0sec }
       } catch {|e|
         # An interrupt is xs stopping the service: let it end.
         if ($e.msg | str lowercase | str contains "interrupt") { error make {msg: $e.msg} }

@@ -235,16 +235,27 @@ figures stood still until a restart. Now:
   second for the sites that had events. Its shape is what the fold wrote, so
   the dashboard, `/api/stats` and the alerts read it unchanged (checked side
   by side on the same 3,000 mixed events: equal except the order of ties).
-- **The tables are a cache.** The store is the truth: on start the service
-  drops the tables and reads the last 32 days again (from an id computed
-  from the time: scru128 ids carry the time in their top 48 bits). Rows
-  older than 31 days before a site's today are deleted; the history shows 30
-  days. A late event on a closed day now counts in that day's history in
-  full, where the fold only added its page views.
-- **Frames younger than two seconds wait for the next pass.** A hit gets its
+- **The tables are a cache of one week; the history is daily summaries.**
+  The store is the truth. Each closed day of a site is written once as a
+  frame, `webstat-day.<site>.<day>` (ttl last:1, meta: views, visitors,
+  clicks, prints, searches, top five), and written again if a late hit
+  changes it, which the collectors' queue allows up to a week back. The raw
+  rows are kept in SQLite only for that week; the dashboard reads the 30
+  newest summaries, and the summaries reach back as far as the store does.
+  On start the service reads eight days of frames (from an id computed from
+  the time: scru128 ids carry the time in their top 48 bits). A store with
+  no summaries is read once from the first frame and every closed day
+  summarized. A day is only summarized while all its raw events are in the
+  cache, so a hit later than the week never overwrites a summary with a part
+  of the day. A late event on a closed day counts in that day in full, where
+  the old fold only added its page views.
+- **Frames younger than a quarter of a second wait for the next pass.** A hit gets its
   id when it arrives and is written a moment later, so under a burst a frame
   with a smaller id could land after a read had passed it: 11 of 18,000 were
-  never counted in one test. With the margin, 66,000 of 66,000 were.
+  never counted in one test. With the margin, 66,000 of 66,000 were (two
+  seconds at first; a quarter of a second counted 45,011 of 45,011 too).
+  Caught up, the service looks again five times a second, so a hit is on
+  the dashboard about 0.3 seconds after it arrived.
 - **Each deploy swaps itself in.** xs starts a service from the create that
   was in the store when it opened, and the create serve.nu appends while the
   server starts does not replace it, so every deploy ran the version before
