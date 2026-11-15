@@ -16,7 +16,7 @@ feed); `/?site=klimaleksikon` shows one site in full.
 | `services/stats.nu` | reads the events in batches into SQLite (http-nu's `stor`) and writes today's figures and a history per day for each site, made with SQL, to `webstat-stats.out` (`sites.<site>`) |
 | `services/alerts.nu` | the morning report and articles taking off, as pushes to the installed app |
 | `templates/page.html`, `templates/board.html`, `templates/overview.html` | the dashboard shell and the region `#board` that Datastar patches (minijinja): one site, or all of them |
-| `templates/river.html`, `templates/visual.html` | the river of one article (a macro the board shares), and `/visual`: every reading of the articles a site's `attention` pattern picks, not just today's |
+| `templates/river.html`, `templates/visual.html` | the river of one article (a macro the board shares), and `/visual`: every reading of the articles a site's `attention` pattern picks, not just today's, read from the stats service's `webstat-vday.<site>.<day>` frames and today's output rather than from the raw events |
 | `beacon.js` | the script for folkets.dk's palette block |
 | `config.nuon` | the sites (origins, link base, name, spike threshold, what clicks count) and the report hour (no secrets) |
 | `secrets.nuon` | local only, gitignored: the collector key, sent once with `POST /admin/settings` |
@@ -217,8 +217,15 @@ xs cat ./store | jq -c 'select(.topic | startswith("webstat.")) | .meta'
 ## Under load
 
 Stress-tested 2026-11-15 on a local copy with `ab`: `POST /hit` takes about
-3,500 requests a second at 50 concurrent with no failures, `/api/stats` about
-2,000 and the dashboard about 550. Storing is never the limit.
+6,400 requests a second at 50 concurrent with no failures (3,700 before it
+got its own path ahead of the router), `/api/stats` about 2,000 and the
+dashboard about 550. Storing is never the limit. http-nu alone answers
+32,000 a second; what a hit costs is its own work, measured per hit: about
+50 µs for the append to the store, 30 for the user agent, bot filter, salt
+and meta, 17 for reading the beacon's JSON. Building the list of every
+route cost 75 and reading config.nuon to find the site 40; both are gone,
+and the collector key is cached for ten seconds in `stor` instead of being
+looked up in the store each time.
 
 Counting is not the limit either any more. Until 2026-11-15 the figures
 were an xs actor folding every event in Nushell, about 4 ms an event, and

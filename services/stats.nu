@@ -161,6 +161,22 @@ def leaves [site: string, day: string]: nothing -> list {
   | each {|l| {view: $l.view, path: $l.path, seconds: $l.seconds} | merge ($l.extra | default "{}" | from json) }
 }
 
+# What /visual needs of one day for the paths a site draws (its
+# `attention` pattern): views and the latest title per path, and the latest
+# leave of each view that carries the measurements. Written per closed day
+# as webstat-vday.<site>.<day>, and for today in the service's output, so
+# /visual never reads the raw events.
+def visual-day [site: string, day: string, only: string]: nothing -> record {
+  let views = (q "select path as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'pageview' group by path" {s: $site, d: $day} | where {|r| $r.name =~ $only })
+  let tl = (titles $site $day)
+  {
+    day: $day
+    views: (to-record $views)
+    titles: ($views | reduce -f {} {|r, acc| let t = ($tl | get -o $r.name); if $t == null { $acc } else { $acc | insert $r.name $t } })
+    leaves: (leaves $site $day | where {|l| $l.path =~ $only and ($l.rest? | default null) != null } | reject view)
+  }
+}
+
 # Every closed day of a site still in the cache, newest first: the daily
 # summaries are made from these.
 def history [site: string, day: string]: nothing -> list {
@@ -300,6 +316,7 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     recent: (q "select path, ts, ref from ws_ev where site = :s and kind = 'pageview' and ts > :t order by rowid" {s: $site, t: ($latest - 3600)})
     feed: (q "select path, title, ref, device, ts from ws_ev where site = :s and kind = 'pageview' and ts is not null order by rowid desc limit 15" {s: $site})
     history: $hist
+    visual: (if $only == null { null } else { visual-day $site $day $only })
   }
 }
 
@@ -314,7 +331,14 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     # Without any, every closed day is summarized once from the raw events,
     # read from the first frame. After that only the last eight days are
     # read: the week a late hit may still change, and a day of margin.
-    let full = ($stored | is-empty)
+    # Per site and day, a hash of the /visual day last written.
+    let vstored = (try { .cat -T "webstat-vday.*" } catch { [] } | each {|f| $f.meta | reject -o service_id })
+    let vhash0 = ($vstored | reduce -f {} {|m, acc| $acc | upsert $m.site (($acc | get -o $m.site | default {}) | upsert $m.day ($m | reject site | to json --raw | hash md5)) })
+    # A site that draws articles but has no /visual days yet needs the
+    # whole store read once as well.
+    let vmissing = ($only | items {|site, o| if $o != null and ($vhash0 | get -o $site) == null { $site } } | compact)
+    mut vhash = $vhash0
+    let full = ($stored | is-empty) or ($vmissing | is-not-empty)
     mut cursor = (if $full { id-at 0 } else { id-at (((date now | into int) // 1_000_000) - 8 * 86_400_000) })
     mut live = false
     mut written = 0
@@ -381,6 +405,15 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
               if $c.day >= $lowest and ($sm | get -o $c.day) != $c {
                 "" | .append $"webstat-day.($site).($c.day)" --ttl "last:1" --meta ($c | insert site $site) | ignore
                 $sm = ($sm | upsert $c.day $c)
+              }
+              let o = ($only | get -o $site)
+              if $c.day >= $lowest and $o != null {
+                let v = (visual-day $site $c.day $o)
+                let hv = ($v | to json --raw | hash md5)
+                if ($vhash | get -o $site | get -o $c.day) != $hv {
+                  "" | .append $"webstat-vday.($site).($c.day)" --ttl "last:1" --meta ($v | insert site $site) | ignore
+                  $vhash = ($vhash | upsert $site (($vhash | get -o $site | default {}) | upsert $c.day $hv))
+                }
               }
             }
             $summaries = ($summaries | upsert $site $sm)

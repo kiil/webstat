@@ -117,6 +117,20 @@ def secrets []: nothing -> record {
   try { (.last webstat.settings).meta | default {} } catch { {} }
 }
 
+# The collector key, cached for ten seconds in http-nu's stor: looking it up
+# in the store on every hit cost about 20 µs.
+def secret-key []: nothing -> string {
+  let db = (stor open)
+  $db | query db "create table if not exists webstat_secret (key text, ts integer)" | ignore
+  let now = (now-seconds)
+  let row = ($db | query db "select key, ts from webstat_secret" | get -o 0)
+  if $row != null and $now - $row.ts < 10 { return $row.key }
+  let key = (secrets | get -o key | default "")
+  $db | query db "delete from webstat_secret" | ignore
+  $db | query db "insert into webstat_secret (key, ts) values (:k, :t)" -p {k: $key, t: $now} | ignore
+  $key
+}
+
 def status [code: int, headers: record = {}]: any -> any {
   metadata set { merge {'http.response': {status: $code, headers: $headers}} }
 }
@@ -385,25 +399,28 @@ def overview-data []: nothing -> record {
 # is made when the page is asked for, not on every new figure.
 def visual-data [site: string]: nothing -> record {
   let conf = (sites | get $site)
-  let only = ($conf | get -o attention)
-  let metas = {|kind: string|
-    if $only == null { [] } else {
-      .cat -T $"webstat.($site).($kind)" | each {|f| $f.meta? | default {} } | where {|m| ($m | get -o path | default "") =~ $only }
-    }
-  }
-  let views = (do $metas "pageview" | group-by path)
-  # The latest leave of each page view, as the stats service counts them.
-  let leaves = (do $metas "leave" | where {|m| ($m | get -o view) != null and ($m | get -o rest) != null }
-    | reduce -f {} {|m, acc| $acc | upsert $m.view $m } | values | group-by path)
+  # The stats service keeps what /visual needs per day: the closed days as
+  # webstat-vday.<site>.<day> frames, today in its output. Reading those
+  # instead of every raw event keeps the page as fast in a year as today.
+  let today = (stats $site | default {} | get -o visual)
+  let days = (if ($conf | get -o attention) == null { [] } else {
+    (try { .cat -T $"webstat-vday.($site).*" | each {|f| $f.meta } } catch { [] })
+    | append (if $today == null { [] } else { [$today] })
+    | sort-by day
+  })
+  let views = ($days | each {|d| $d.views | transpose path n | insert day $d.day } | flatten)
+  let titles = ($days | reduce -f {} {|d, acc| $acc | merge $d.titles })
+  let by_path = ($views | group-by path)
+  let leaves = ($days | each {|d| $d.leaves } | flatten | group-by path)
   let stories = ($leaves | items {|path, ls|
     let at = (attention-of $ls)
-    let seen = ($views | get -o $path | default [])
+    let seen = ($by_path | get -o $path | default [])
     if $at == null { null } else {
       {
         name: $path
-        title: ($seen | get -o title | compact | last 1 | get -o 0)
-        views: ($seen | length)
-        since: ($seen | get -o day | compact | get -o 0)
+        title: ($titles | get -o $path)
+        views: ($seen | get -o n | default [] | math sum)
+        since: ($seen | get -o day | get -o 0)
       } | merge $at
     }
   } | compact | sort-by n --reverse)
@@ -423,43 +440,56 @@ def board [site: any]: nothing -> string {
   }
 }
 
-{|req|
-  dispatch $req [
-    (route {method: "POST", path: "/hit"} {|req ctx|
-      # The body first, before anything else touches the pipeline.
-      let r = (report)
-      let origin = ($req.headers | get -o origin | default "")
-      let site = (site-of $origin)
-      let ua = ($req.headers | get -o user-agent | default "")
-      let key = (secrets | get -o key | default "")
-      let keyed = $key != "" and (($req.headers | get -o x-webstat-key | default "") == $key)
-      let cors = {"Access-Control-Allow-Origin": $origin, "Vary": "Origin"}
-      if $site == null {
-        "" | status 403
-      } else if $r == null or $ua == "" or ($ua =~ $BOT) or ($req.headers | get -o sec-purpose | default "" | str contains "prefetch") {
-        # Nothing worth storing; answer as if it were, so nothing retries.
-        "" | status 204 $cors
-      } else if $keyed and (seen-before ($req.headers | get -o x-webstat-id | default "")) {
-        # A collector sending again what already arrived (its first try
-        # timed out after webstat had stored it).
-        "" | status 204 $cors
-      } else {
-        # A collector's queue sends a hit late with the time it happened.
-        let at = (sent-at $req $keyed)
-        let day = ($at | default (now-seconds) | into datetime --format '%s' | date to-timezone Europe/Copenhagen | format date "%Y-%m-%d")
-        let stamp = {day: $day, ts: ($at | default (now-seconds))}
-        let meta = (if $r.kind == "pageview" {
-          let ip = (client-ip $req $keyed)
-          # Only today's salt exists, so a late view from an earlier day has no visitor.
-          let visitor = (if (internal-ip $ip) or $day != (today) { null } else { $"(salt $day)|($ip)|($ua)" | hash sha256 | str substring 0..15 })
-          $r.meta | merge (agent $ua) | merge $stamp | merge {visitor: $visitor}
-        } else {
-          $r.meta | merge $stamp
-        })
-        "" | .append $"webstat.($site).($r.kind)" --meta ($meta | compact) | ignore
-        "" | status 204 $cors
-      }
+# POST /hit, ahead of the router: building the list of every route on each
+# request cost about 75 µs of the 256 a hit took, and reading config.nuon to
+# find the site another 40 (measured 2026-11-15). `origins` is the origin ->
+# site lookup made once when this file loads.
+def hit [req: record, origins: record, body: any]: nothing -> any {
+  let r = ($body | report)
+  let origin = ($req.headers | get -o origin | default "")
+  let site = ($origins | get -o $origin)
+  let ua = ($req.headers | get -o user-agent | default "")
+  let key = (secret-key)
+  let keyed = $key != "" and (($req.headers | get -o x-webstat-key | default "") == $key)
+  let cors = {"Access-Control-Allow-Origin": $origin, "Vary": "Origin"}
+  if $site == null {
+    "" | status 403
+  } else if $r == null or $ua == "" or ($ua =~ $BOT) or ($req.headers | get -o sec-purpose | default "" | str contains "prefetch") {
+    # Nothing worth storing; answer as if it were, so nothing retries.
+    "" | status 204 $cors
+  } else if $keyed and (seen-before ($req.headers | get -o x-webstat-id | default "")) {
+    # A collector sending again what already arrived (its first try
+    # timed out after webstat had stored it).
+    "" | status 204 $cors
+  } else {
+    # A collector's queue sends a hit late with the time it happened.
+    let at = (sent-at $req $keyed)
+    let day = ($at | default (now-seconds) | into datetime --format '%s' | date to-timezone Europe/Copenhagen | format date "%Y-%m-%d")
+    let stamp = {day: $day, ts: ($at | default (now-seconds))}
+    let meta = (if $r.kind == "pageview" {
+      let ip = (client-ip $req $keyed)
+      # Only today's salt exists, so a late view from an earlier day has no visitor.
+      let visitor = (if (internal-ip $ip) or $day != (today) { null } else { $"(salt $day)|($ip)|($ua)" | hash sha256 | str substring 0..15 })
+      $r.meta | merge (agent $ua) | merge $stamp | merge {visitor: $visitor}
+    } else {
+      $r.meta | merge $stamp
     })
+    "" | .append $"webstat.($site).($r.kind)" --meta ($meta | compact) | ignore
+    "" | status 204 $cors
+  }
+}
+
+# Every site's origins, origin -> site, read once when this file loads.
+let ORIGINS = (open $CONFIG | get sites | items {|id, s| $s.origins | each {|o| {o: $o, id: $id} } } | flatten
+  | reduce -f {} {|r, acc| $acc | insert $r.o $r.id })
+
+{|req|
+  # The body first, before anything else touches the pipeline.
+  let body = $in
+  if $req.method == "POST" and $req.path == "/hit" {
+    hit $req $ORIGINS $body
+  } else {
+  $body | dispatch $req [
 
     # The hot list for a site's own block (folkets.dk fetches it through
     # nyt.php): articles only (a headline, not the front page or /abonnent)
@@ -488,6 +518,8 @@ def board [site: any]: nothing -> string {
         "key (32+ characters) is required" | status 400 {"Content-Type": "text/plain"}
       } else {
         "" | .append webstat.settings --ttl "last:1" --meta {key: $key} | ignore
+        # A new key holds at once, not after the ten-second cache.
+        try { stor open | query db "delete from webstat_secret" | ignore }
         "" | status 204
       }
     })
@@ -536,7 +568,9 @@ def board [site: any]: nothing -> string {
     # moving while /hit still answers.
     (route {method: "GET", path: "/api/actor"} {|req ctx|
       let lifecycle = {|pattern| .cat -T $pattern | last 15 | each {|f| {topic: $f.topic, id: $f.id, meta: ($f.meta? | default {})} } }
-      let last_event = (try { .cat -T "webstat.*" | last 1 | get -o 0 } catch { null })
+      # The newest event: the newest of each site's and kind's latest frame,
+      # indexed lookups rather than a read of every event.
+      let last_event = (sites | columns | each {|s| [pageview read leave click teasers tclick search] | each {|k| try { .last $"webstat.($s).($k)" } catch { null } } } | flatten | compact | sort-by id | last 1 | get -o 0)
       {
         stats: (do $lifecycle "xs.service.webstat-stats.*")
         service: (do $lifecycle "xs.service.webstat-alerts.*")
@@ -599,4 +633,5 @@ def board [site: any]: nothing -> string {
     # and the icons.
     (route true {|req ctx| .static ($HERE | path join "public") $req.path })
   ]
+  }
 }
