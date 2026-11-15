@@ -16,7 +16,7 @@ feed); `/?site=klimaleksikon` shows one site in full.
 | `services/stats.nu` | reads the events in batches into SQLite (http-nu's `stor`) and writes today's figures and a history per day for each site, made with SQL, to `webstat-stats.out` (`sites.<site>`) |
 | `services/alerts.nu` | the morning report and articles taking off, as pushes to the installed app |
 | `templates/page.html`, `templates/board.html`, `templates/overview.html` | the dashboard shell and the region `#board` that Datastar patches (minijinja): one site, or all of them |
-| `templates/river.html`, `templates/visual.html` | the river of one article (a macro the board shares), and `/visual`: every reading of the articles a site's `attention` pattern picks, not just today's, read from the stats service's `webstat-vday.<site>.<day>` frames and today's output rather than from the raw events |
+| `templates/river.html`, `templates/visual.html` | the river of one article (a macro the board shares), and `/visual`: every reading of the articles a site's `attention` pattern picks, not just today's, made by the stats service from its `webstat-vday.<site>.<day>` frames and today's events, and read from one `webstat-visual.<site>` frame; only the articles that changed are worked out again, at most every five seconds |
 | `beacon.js` | the script for folkets.dk's palette block |
 | `config.nuon` | the sites (origins, link base, name, spike threshold, what clicks count) and the report hour (no secrets) |
 | `secrets.nuon` | local only, gitignored: the collector key, sent once with `POST /admin/settings` |

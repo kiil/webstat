@@ -399,33 +399,11 @@ def overview-data []: nothing -> record {
 # is made when the page is asked for, not on every new figure.
 def visual-data [site: string]: nothing -> record {
   let conf = (sites | get $site)
-  # The stats service keeps what /visual needs per day: the closed days as
-  # webstat-vday.<site>.<day> frames, today in its output. Reading those
-  # instead of every raw event keeps the page as fast in a year as today.
-  let today = (stats $site | default {} | get -o visual)
-  let days = (if ($conf | get -o attention) == null { [] } else {
-    (try { .cat -T $"webstat-vday.($site).*" | each {|f| $f.meta } } catch { [] })
-    | append (if $today == null { [] } else { [$today] })
-    | sort-by day
-  })
-  let views = ($days | each {|d| $d.views | transpose path n | insert day $d.day } | flatten)
-  let titles = ($days | reduce -f {} {|d, acc| $acc | merge $d.titles })
-  let by_path = ($views | group-by path)
-  let leaves = ($days | each {|d| $d.leaves } | flatten | group-by path)
-  let stories = ($leaves | items {|path, ls|
-    let at = (attention-of $ls)
-    let seen = ($by_path | get -o $path | default [])
-    if $at == null { null } else {
-      {
-        name: $path
-        title: ($titles | get -o $path)
-        views: ($seen | get -o n | default [] | math sum)
-        since: ($seen | get -o day | get -o 0)
-      } | merge $at
-    }
-  } | compact | sort-by n --reverse)
+  # The stats service makes the stories (services/stats.nu) and keeps them
+  # in one frame per site, so the page only reads it.
+  let v = (try { (.last $"webstat-visual.($site)").meta } catch { null })
   {
-    stories: $stories
+    stories: ($v | get -o stories | default [])
     site: ($conf | insert id $site)
     rendered: (date now | date to-timezone Europe/Copenhagen | format date "%H:%M:%S")
   }

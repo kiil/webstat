@@ -177,6 +177,29 @@ def visual-day [site: string, day: string, only: string]: nothing -> record {
   }
 }
 
+# What decides each path's story in one /visual day: its views, title and
+# number of measured leaves, as text per path.
+def path-sigs [v: record]: nothing -> record {
+  let lp = ($v.leaves | group-by path)
+  $v.views | columns | append ($lp | columns) | uniq | reduce -f {} {|p, acc|
+    $acc | insert $p ({n: ($v.views | get -o $p), t: ($v.titles | get -o $p), l: ($lp | get -o $p | default [] | length)} | to json --raw)
+  }
+}
+
+# One article's story for /visual from every /visual day: where its readers
+# rested and stopped (attention.nu), its views, title and first day.
+def story [path: string, days: list]: nothing -> any {
+  let at = (attention-of ($days | each {|d| $d.leaves | where path == $path } | flatten))
+  if $at == null { return null }
+  let seen = ($days | where {|d| ($d.views | get -o $path) != null })
+  {
+    name: $path
+    title: ($days | each {|d| $d.titles | get -o $path } | compact | last 1 | get -o 0)
+    views: ($seen | reduce -f 0 {|d, acc| $acc + ($d.views | get $path) })
+    since: ($seen | get -o 0.day)
+  } | merge $at
+}
+
 # Every closed day of a site still in the cache, newest first: the daily
 # summaries are made from these.
 def history [site: string, day: string]: nothing -> list {
@@ -338,6 +361,17 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     # whole store read once as well.
     let vmissing = ($only | items {|site, o| if $o != null and ($vhash0 | get -o $site) == null { $site } } | compact)
     mut vhash = $vhash0
+    # /visual: the closed days per site (site -> day -> visual day), the
+    # stories made from them and today, and the paths whose story must be
+    # made again. Only those are recomputed, so the page reads a finished
+    # webstat-visual.<site> frame instead of working through every leave.
+    mut vdays = ($vstored | reduce -f {} {|m, acc| $acc | upsert $m.site (($acc | get -o $m.site | default {}) | upsert $m.day ($m | reject site)) })
+    let vpaths0 = ($vstored | reduce -f {} {|m, acc| $acc | upsert $m.site (($acc | get -o $m.site | default []) | append ($m.views | columns) | append ($m.leaves | get -o path | default []) | uniq) })
+    mut vdirty = $vpaths0
+    mut vsig = {}
+    mut vday_of = {}
+    mut stories = {}
+    mut vwritten = 0
     let full = ($stored | is-empty) or ($vmissing | is-not-empty)
     mut cursor = (if $full { id-at 0 } else { id-at (((date now | into int) // 1_000_000) - 8 * 86_400_000) })
     mut live = false
@@ -413,6 +447,8 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
                 if ($vhash | get -o $site | get -o $c.day) != $hv {
                   "" | .append $"webstat-vday.($site).($c.day)" --ttl "last:1" --meta ($v | insert site $site) | ignore
                   $vhash = ($vhash | upsert $site (($vhash | get -o $site | default {}) | upsert $c.day $hv))
+                  $vdays = ($vdays | upsert $site (($vdays | get -o $site | default {}) | upsert $c.day $v))
+                  $vdirty = ($vdirty | upsert $site (($vdirty | get -o $site | default []) | append (path-sigs $v | columns) | uniq))
                 }
               }
             }
@@ -426,10 +462,37 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
         if $live and ($dirty | is-not-empty) and ($caught_up or $now - $written >= 1) {
           for site in $dirty {
             $outs = ($outs | upsert $site (summarize $site $cursor ($hist | get $site | get rows) ($only | get -o $site)))
+            let vt = ($outs | get $site | get -o visual)
+            if $vt != null {
+              let sig = (path-sigs $vt)
+              let old = ($vsig | get -o $site | default {})
+              let changed = (if ($vday_of | get -o $site) != $vt.day {
+                $sig | columns | append ($old | columns)
+              } else {
+                $sig | items {|p, x| if ($old | get -o $p) != $x { $p } } | compact
+              })
+              $vdirty = ($vdirty | upsert $site (($vdirty | get -o $site | default []) | append $changed | uniq))
+              $vsig = ($vsig | upsert $site $sig)
+              $vday_of = ($vday_of | upsert $site $vt.day)
+            }
           }
           "" | .append webstat-stats.out --ttl "last:1" --meta {updated: $cursor, seen: $cursor, sites: $outs} | ignore
           $dirty = []
           $written = $now
+        }
+        # Make the stories of the paths that changed, at most every five
+        # seconds, and write each site's as one frame for /visual.
+        if $live and $now - $vwritten >= 5 {
+          for site in ($vdirty | items {|k, ps| if ($ps | is-not-empty) and ($only | get -o $k) != null { $k } } | compact) {
+            let vt = ($outs | get -o $site | get -o visual)
+            let days = ($vdays | get -o $site | default {} | values | where {|d| $vt == null or $d.day != $vt.day } | append (if $vt == null { [] } else { [$vt] }) | sort-by day)
+            mut st = ($stories | get -o $site | default {})
+            for p in ($vdirty | get $site) { $st = ($st | upsert $p (story $p $days)) }
+            $stories = ($stories | upsert $site $st)
+            "" | .append $"webstat-visual.($site)" --ttl "last:1" --meta {updated: $cursor, stories: ($st | values | compact | sort-by n --reverse)} | ignore
+            $vdirty = ($vdirty | upsert $site [])
+          }
+          $vwritten = $now
         }
         # Caught up, it looks again five times a second, so a hit is on the
         # dashboard about half a second after it arrived.
