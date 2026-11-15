@@ -46,7 +46,7 @@ export def clock [seconds: any]: nothing -> any {
 
 # The morning report across all sites: {day, title, body, url}, or null when
 # there is no earlier day with views. `sites` is config.nuon's, `all` the
-# stats actor's figures per site, `today` a date as text.
+# stats service's figures per site, `today` a date as text.
 export def morning-report [sites: record, all: record, today: string]: nothing -> any {
   let days = ($sites | transpose id conf | each {|r|
     let y = ($all | get -o $r.id | get -o history | default [] | where day < $today | first 1 | get -o 0)

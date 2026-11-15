@@ -6,10 +6,9 @@
 # table, subheading) how many reached it, the median seconds they spent
 # with it in view, how many clicked into it, and how many stopped there.
 #
-# The stats actor folds today's leaves through this and the server all of an
-# article's leaves (/visual). The actor's engine sees nothing outside its
-# `run`, so serve.nu writes this file into the actor when it registers it:
-# keep it one self-contained command.
+# The stats service (services/stats.nu) runs today's leaves through this and
+# the server all of an article's leaves (/visual). Keep it one
+# self-contained command.
 export def attention-of [leaves: list]: nothing -> any {
   let pct = {|a: int, b: int| if $b == 0 { null } else { [($a * 100 // $b) 100] | math min } }
   let median = {|xs: list| if ($xs | is-empty) { null } else { $xs | math median | into int } }

@@ -12,8 +12,8 @@ feed); `/?site=klimaleksikon` shows one site in full.
 | --- | --- |
 | `serve.nu` | http-nu handler: `POST /hit` (events), `GET /` (live dashboard), `GET /visual` (a site's articles from their first reading to now), `GET /updates` and `GET /refresh` (Datastar SSE), `GET /api/hot`, `GET /api/stats`, `GET /health`, `GET /whoami`; all but `/hit` take `?site=` |
 | `lib.nu` | hot score and small helpers shared by the handler and the service |
-| `attention.nu` | where the readers of an article rest and stop, from its leaves; used by the handler and written into the actor |
-| `actors/stats.nu` | folds the events into today's figures and a history per day for each site, written to `webstat-stats.out` (`sites.<site>`) |
+| `attention.nu` | where the readers of an article rest and stop, from its leaves; used by the handler and used by the stats service |
+| `services/stats.nu` | reads the events in batches into SQLite (http-nu's `stor`) and writes today's figures and a history per day for each site, made with SQL, to `webstat-stats.out` (`sites.<site>`) |
 | `services/alerts.nu` | the morning report and articles taking off, as pushes to the installed app |
 | `templates/page.html`, `templates/board.html`, `templates/overview.html` | the dashboard shell and the region `#board` that Datastar patches (minijinja): one site, or all of them |
 | `templates/river.html`, `templates/visual.html` | the river of one article (a macro the board shares), and `/visual`: every reading of the articles a site's `attention` pattern picks, not just today's |
@@ -177,7 +177,7 @@ are counted and ad blockers leave it alone, as on a PHP site.
 ## Run
 
 On cross.stream: push to `main`. `cross-stream.nuon` turns on the store, the
-services (the stats actor needs them) and the Datastar bundle; the site is
+services (the stats service needs them) and the Datastar bundle; the site is
 live at `https://webstat.kiil.cross.stream`.
 
 Locally:
@@ -186,7 +186,7 @@ Locally:
 http-nu :3080 --store ./store --services --datastar serve.nu
 ```
 
-- Without `--services` the stats actor does not run and the dashboard stays
+- Without `--services` the stats service does not run and the dashboard stays
   empty (the views are still stored).
 - Without `--datastar` the page renders once and never updates. The handler
   takes the bundle's path from `$DATASTAR_JS_PATH` and falls back to
@@ -214,10 +214,53 @@ Read the raw events with the CLI while the server runs:
 xs cat ./store | jq -c 'select(.topic | startswith("webstat.")) | .meta'
 ```
 
+## Under load
+
+Stress-tested 2026-11-15 on a local copy with `ab`: `POST /hit` takes about
+3,500 requests a second at 50 concurrent with no failures, `/api/stats` about
+2,000 and the dashboard about 550. Storing is never the limit.
+
+Counting is not the limit either any more. Until 2026-11-15 the figures
+were an xs actor folding every event in Nushell, about 4 ms an event, and
+under a burst (thousands of hits within seconds) its live subscription fell
+behind and stopped without an error frame: every hit was stored, but the
+figures stood still until a restart. Now:
+
+- **The stats service reads in batches** (`services/stats.nu`):
+  `.cat --after <cursor> --limit 2000` in a loop. Falling behind only makes
+  the next batch bigger; nothing can be skipped.
+- **The events go into SQLite**, one row each (`ws_ev`, and `ws_seen` for
+  the teasers a reader saw), in http-nu's in-memory `stor`. An insert costs a
+  few microseconds; the summary is SQL over today's rows, made at most once a
+  second for the sites that had events. Its shape is what the fold wrote, so
+  the dashboard, `/api/stats` and the alerts read it unchanged (checked side
+  by side on the same 3,000 mixed events: equal except the order of ties).
+- **The tables are a cache.** The store is the truth: on start the service
+  drops the tables and reads every frame again (about 1,300 a second), and
+  until it has caught up the dashboard shows the last summary written. Rows
+  older than 31 days before a site's today are deleted; the history shows 30
+  days. A late event on a closed day now counts in that day's history in
+  full, where the fold only added its page views.
+
+Tested with 18,000 hits in four seconds: the figures were complete three
+seconds later (with the actor they stopped; with the batch fold they took
+two minutes). serve.nu terminates the old actor once in a store that still
+has it.
+
+- **The collector queues** what webstat did not take (`sites/docujai/nyt.php`):
+  no answer or a 5xx puts the hit in `~/.webstat-queue` with the time it
+  happened and an id, and later hits send the queue after themselves with
+  `X-Webstat-At` and `X-Webstat-Id`. `/hit` trusts both only with the key:
+  the time (up to a week back) sets `day` and `ts`, and an id seen in the last
+  two days is not stored again. The ids live in http-nu's in-memory stor, so
+  a resend across a restart can count twice, and a late view from an earlier
+  day has no visitor (only today's salt exists). folkets.dk's and
+  klimaleksikon.dk's collectors live in their own repos and do not queue yet.
+
 ## Live dashboard
 
 The page opens `GET /updates`, an SSE stream that sends `#board` as it stands
-and then a new `#board` every time the actor writes `webstat-stats.out`, i.e.
+and then a new `#board` every time the stats service writes `webstat-stats.out`, i.e.
 on every view. When the page comes back from the background (focus,
 visibility, `pageshow`, `online`, and once a minute while visible) it calls
 `GET /refresh` for one patch, because a stream can die without an error. If
@@ -307,7 +350,7 @@ trusted with the reader's address.
 
 ## Hot right now
 
-The actor keeps the last hour of views as `{path, ts}` (`recent` in its
+The stats service keeps the last hour of views as `{path, ts}` (`recent` in its
 output; `ts` is the server's clock in seconds). When the board renders, each
 view weighs `0.5 ^ (age / 900)` (a 15-minute half-life) and the weights are
 summed per path; the ten highest make "Hot lige nu". The score is computed at

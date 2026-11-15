@@ -1,0 +1,325 @@
+# Today's figures and history per site, written to `webstat-stats.out`
+# (ttl last:1, `sites.<site>`), so the dashboard reads one frame. serve.nu
+# registers this as xs.service.webstat-stats and puts
+# `const HERE = '<checkout>'` in front of it.
+#
+# The events are kept in SQLite (http-nu's in-memory `stor`), one row each,
+# and the figures are SQL over today's rows. Until 2026-11-15 they were a
+# fold in Nushell that cost about 4 ms an event and grew dearer through the
+# day; an insert costs a few microseconds and a summary a few milliseconds,
+# however busy the day. The store stays the only truth: the tables are a
+# cache, dropped and filled again from the first frame each time the service
+# starts.
+#
+# It reads the store in batches with `.cat --after <cursor>`, never through a
+# live subscription, which a burst of hits overran when this was an xs actor
+# (2026-11-15): falling behind only makes the next batch bigger, and nothing
+# can be skipped. It writes nothing until it has caught up, then at most
+# once a second for the sites that had events.
+#
+# What counts: the day comes from the frame's meta (set by the server in
+# Copenhagen time), and a site's today is the latest day it has events for.
+# Rows older than 31 days before a site's today are deleted; the history
+# shows 30 days. A page view whose `from` is the front page is a front page
+# click, and the reading of that view (read events and leave by the same
+# view id) is counted per article as what the teaser led to.
+use ($HERE | path join "attention.nu") *
+
+const BATCH = 2000
+const KINDS = [pageview read leave click teasers tclick search]
+const COLS = [id site day kind ts path view title ref device browser system type visitor frm depth seconds target mod pos q qkey hits more extra]
+
+def db []: nothing -> any { stor open }
+
+def q [sql: string, params: record = {}]: nothing -> list {
+  db | query db $sql -p $params
+}
+
+def setup []: nothing -> nothing {
+  let d = (db)
+  for t in [ws_ev ws_seen] { $d | query db $"drop table if exists ($t)" | ignore }
+  $d | query db $"create table ws_ev \(($COLS | each {|c| if $c in [ts depth seconds hits more pos] { $'($c) integer' } else { $'($c) text' } } | str join ', ')\)" | ignore
+  $d | query db "create table ws_seen (id text, site text, day text, path text, mod text, pos integer, title text)" | ignore
+  $d | query db "create index ws_ev_day on ws_ev (site, day, kind)" | ignore
+  $d | query db "create index ws_ev_ts on ws_ev (site, kind, ts)" | ignore
+  $d | query db "create index ws_ev_view on ws_ev (site, day, view)" | ignore
+  $d | query db "create index ws_seen_day on ws_seen (site, day)" | ignore
+}
+
+def text-or-null [v: any]: nothing -> any {
+  if $v == null { null } else { $v | into string }
+}
+
+# Stores one frame. Returns its site and day, or null for a frame that is
+# not an event.
+def store [f: record]: nothing -> any {
+  let p = ($f.topic | split row ".")
+  let kind = ($p | last)
+  if ($p | length) != 3 or ($p | first) != "webstat" or $kind not-in $KINDS { return null }
+  let m = ($f.meta? | default {})
+  let day = ($m | get -o day | default "")
+  if $day == "" { return null }
+  let site = ($p | get 1)
+  let path = ($m | get -o path | default "/")
+  let blank = ($COLS | reduce -f {} {|c, acc| $acc | insert $c null })
+  let base = ($blank | merge {id: $f.id, site: $site, day: $day, kind: $kind, ts: ($m | get -o ts), path: $path, view: ($m | get -o view)})
+  let row = (match $kind {
+    "pageview" => ($base | merge {
+      title: ($m | get -o title), ref: ($m | get -o ref), device: ($m | get -o device), browser: ($m | get -o browser)
+      system: ($m | get -o system), type: ($m | get -o type), visitor: ($m | get -o visitor), frm: ($m | get -o from)
+    })
+    "read" => ($base | merge {depth: ($m | get -o depth)})
+    "leave" => ($base | merge {seconds: ($m | get -o seconds), extra: ($m | select -o depth at rest marks | compact | to json --raw)})
+    "click" => ($base | merge {target: (text-or-null ($m | get -o target))})
+    "tclick" => ($base | merge {target: (text-or-null ($m | get -o target)), mod: (text-or-null ($m | get -o mod)), pos: ($m | get -o pos)})
+    "search" => {
+      let q = ($m | get -o q | default "")
+      $base | merge {q: $q, qkey: ($q | str lowercase), hits: ($m | get -o hits), more: (if ($m | get -o more | default false) { 1 } else { 0 })}
+    }
+    _ => $base
+  })
+  let d = (db)
+  $d | query db $"insert into ws_ev \(($COLS | str join ',')\) values \(($COLS | each {|c| $':($c)' } | str join ',')\)" -p $row | ignore
+  if $kind == "teasers" {
+    for s in ($m | get -o seen | default []) {
+      $d | query db "insert into ws_seen (id, site, day, path, mod, pos, title) values (:id, :site, :day, :path, :mod, :pos, :title)" -p {
+        id: $f.id, site: $site, day: $day, path: ($s | get -o 0), mod: (text-or-null ($s | get -o 1)), pos: ($s | get -o 2), title: ($s | get -o 3)
+      } | ignore
+    }
+  }
+  {site: $site, day: $day}
+}
+
+# Rows {name, views} as a record name -> views.
+def to-record [rows: list]: nothing -> record {
+  $rows | reduce -f {} {|r, acc| $acc | upsert ($r.name | into string) $r.views }
+}
+
+def median [xs: list]: nothing -> any {
+  if ($xs | is-empty) { null } else { $xs | math median | into int }
+}
+
+def pct [a: int, b: int]: nothing -> any {
+  if $b == 0 { null } else { [($a * 100 // $b) 100] | math min }
+}
+
+def total [rows: list]: nothing -> int {
+  $rows | reduce -f 0 {|r, acc| $acc + $r.views }
+}
+
+# Count of one pageview column for a day, most first.
+def top [site: string, day: string, col: string, n: int, where_: string = ""]: nothing -> list {
+  q $"select ($col) as name, count\(*\) as views from ws_ev where site = :s and day = :d and kind = 'pageview' and ($col) is not null ($where_) group by ($col) order by views desc, min\(rowid\) limit :n" {s: $site, d: $day, n: $n}
+}
+
+# The latest title of each path on a day: a page view's, else a teaser's.
+def titles [site: string, day: string]: nothing -> record {
+  let teased = (q "select path as name, title as views from ws_seen where rowid in (select min(rowid) from ws_seen where site = :s and day = :d and title is not null group by path)" {s: $site, d: $day})
+  let viewed = (q "select path as name, title as views from ws_ev where rowid in (select max(rowid) from ws_ev where site = :s and day = :d and kind = 'pageview' and title is not null group by path)" {s: $site, d: $day})
+  (to-record $teased) | merge (to-record $viewed)
+}
+
+# The latest leave of each page view on a day.
+def leaves [site: string, day: string]: nothing -> list {
+  q "select view, path, seconds, extra from ws_ev where rowid in (select max(rowid) from ws_ev where site = :s and day = :d and kind = 'leave' and view is not null group by view)" {s: $site, d: $day}
+  | each {|l| {view: $l.view, path: $l.path, seconds: $l.seconds} | merge ($l.extra | default "{}" | from json) }
+}
+
+# The last 30 closed days of a site, newest first.
+def history [site: string, day: string]: nothing -> list {
+  let p = {s: $site, d: $day}
+  let days = (q "select day, sum(kind = 'pageview') as views, count(distinct visitor) as visitors, sum(kind = 'click' and target is not null and target not like '/print/%') as clicks, sum(kind = 'click' and target like '/print/%') as prints, sum(kind = 'search' and qkey != '') as searches from ws_ev where site = :s and day < :d group by day order by day desc limit 30" $p)
+  if ($days | is-empty) { return [] }
+  let tops = (q "select day, path, n from (select day, path, count(*) as n, row_number() over (partition by day order by count(*) desc, min(rowid)) as r from ws_ev where site = :s and day < :d and kind = 'pageview' group by day, path) where r <= 5 order by day, r" $p | group-by day)
+  $days | each {|r|
+    let t = (titles $site $r.day)
+    {
+      views: $r.views, visitors: $r.visitors, clicks: $r.clicks, prints: $r.prints, searches: $r.searches
+      top: ($tops | get -o $r.day | default [] | each {|x| {name: $x.path, views: $x.n, title: ($t | get -o $x.path)} })
+      day: $r.day
+    }
+  }
+}
+
+# One site's summary for the dashboard, in the shape the server reads.
+def summarize [site: string, id: string, hist: list, only: any]: nothing -> record {
+  let day = (q "select max(day) as d from ws_ev where site = :s" {s: $site} | get 0.d)
+  let p = {s: $site, d: $day}
+  let tl = (titles $site $day)
+  let titled = {|rows| $rows | each {|r| $r | insert title ($tl | get -o $r.name) } }
+  let ls = (leaves $site $day)
+  let by_path = ($ls | group-by path)
+  let paths = (top $site $day path 500)
+  let reads = (q "select path, sum(depth = 50) as r50, sum(depth = 100) as r100 from ws_ev where site = :s and day = :d and kind = 'read' group by path" $p | reduce -f {} {|r, acc| $acc | insert $r.path $r })
+  let clicks_from = (q "select path as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'click' and (target is null or target not like '/print/%') group by path order by views desc, min(rowid)" $p)
+  let prints = (q "select path as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'click' and target like '/print/%' group by path order by views desc, min(rowid)" $p)
+  let targets = (q "select target as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'click' and target is not null and target not like '/print/%' group by target order by views desc, min(rowid)" $p)
+
+  # Per article (a path with a headline, not the front page): views, the
+  # share that read halfway and to the end, median seconds visible and
+  # support clicks from it.
+  let cf = (to-record $clicks_from)
+  let pr = (to-record $prints)
+  let articles = ($paths | first 30 | where {|r| $r.name != "/" and ($tl | get -o $r.name) != null } | first 15 | each {|r|
+    let rd = ($reads | get -o $r.name | default {r50: 0, r100: 0})
+    {
+      name: $r.name
+      title: ($tl | get $r.name)
+      views: $r.views
+      read50: ([(($rd.r50 + $rd.r100) * 100 // $r.views) 100] | math min)
+      read100: ([($rd.r100 * 100 // $r.views) 100] | math min)
+      median: (median ($by_path | get -o $r.name | default [] | each {|l| $l.seconds }))
+      clicks: ($cf | get -o $r.name | default 0)
+      prints: ($pr | get -o $r.name | default 0)
+    }
+  })
+
+  # Attention in the most read articles that have measurements, or in the
+  # most read of the paths the site asks for.
+  let pool = (if $only == null { $articles } else {
+    $paths | where {|r| $r.name =~ $only and ($tl | get -o $r.name) != null } | each {|r| {name: $r.name, title: ($tl | get $r.name), views: $r.views} }
+  })
+  let attended = ($pool | each {|a|
+    let at = (attention-of ($by_path | get -o $a.name | default []))
+    if $at == null { null } else { {name: $a.name, title: $a.title, views: $a.views} | merge $at }
+  } | compact | first 6)
+
+  # Front page teasers: seen (a second in view), clicked, and what the click
+  # led to (views arriving from the front page, their reading).
+  let fronted = "select view from ws_ev where site = :s and day = :d and kind = 'pageview' and frm = '/' and path != '/' and view is not null"
+  let front_views = (q $fronted $p | each {|r| $r.view } | reduce -f {} {|v, acc| $acc | upsert $v true })
+  let front_in = (to-record (q "select path as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'pageview' and frm = '/' and path != '/' and view is not null group by path" $p))
+  let front_reads = (q $"select path, sum\(depth = 50\) as r50, sum\(depth = 100\) as r100 from ws_ev where site = :s and day = :d and kind = 'read' and view in \(($fronted)\) group by path" $p | reduce -f {} {|r, acc| $acc | insert $r.path $r })
+  let front_leaves = ($ls | where {|l| ($front_views | get -o $l.view) != null } | group-by path)
+  let seen = (to-record (q "select path as name, count(*) as views from ws_seen where site = :s and day = :d group by path" $p))
+  let at = (to-record (q "select path as name, mod || coalesce(pos, '') as views from ws_seen where rowid in (select max(rowid) from ws_seen where site = :s and day = :d group by path)" $p))
+  let tclicks = (to-record (q "select target as name, count(*) as views from ws_ev where site = :s and day = :d and kind = 'tclick' and target is not null group by target" $p))
+  let teasers = ($seen | columns | append ($tclicks | columns) | uniq | each {|path|
+    let s = ($seen | get -o $path | default 0)
+    let c = ($tclicks | get -o $path | default 0)
+    let arrived = ($front_in | get -o $path | default 0)
+    let fr = ($front_reads | get -o $path | default {r50: 0, r100: 0})
+    let fl = ($front_leaves | get -o $path | default [])
+    {
+      name: $path
+      title: ($tl | get -o $path)
+      at: ($at | get -o $path)
+      seen: $s
+      clicks: $c
+      ctr: (if $s == 0 { null } else { ($c * 1000 // $s) / 10 })
+      arrived: $arrived
+      read50: (pct ($fr.r50 + $fr.r100) $arrived)
+      read100: (pct $fr.r100 $arrived)
+      median: (median ($fl | each {|l| $l.seconds }))
+      # Clicks that turned into reading: halfway or a minute with it.
+      good: ($fl | where {|l| ($l.depth? | default 0) >= 50 or $l.seconds >= 60 } | length)
+    }
+  } | sort-by seen clicks --reverse | first 20)
+  # The module a teaser sits in: each showcase place on its own, the other
+  # modules as one.
+  let modkey = "case when mod = 'f' then 'f' || coalesce(pos, '') else mod end"
+  let mod_seen = (to-record (q $"select ($modkey) as name, count\(*\) as views from ws_seen where site = :s and day = :d and mod is not null group by name" $p))
+  let mod_clicks = (to-record (q $"select ($modkey) as name, count\(*\) as views from ws_ev where site = :s and day = :d and kind = 'tclick' and mod is not null group by name" $p))
+  let modules = ($mod_seen | columns | append ($mod_clicks | columns) | uniq | each {|k|
+    let s = ($mod_seen | get -o $k | default 0)
+    let c = ($mod_clicks | get -o $k | default 0)
+    {mod: $k, seen: $s, clicks: $c, ctr: (if $s == 0 { null } else { ($c * 1000 // $s) / 10 })}
+  } | sort-by mod)
+
+  # The words in lower case are the key; the latest spelling, result count
+  # and next page are kept, since the index changes.
+  let searches = (q "select e.q as q, g.n as n, e.hits as hits, e.more as more from (select qkey, count(*) as n, max(rowid) as last from ws_ev where site = :s and day = :d and kind = 'search' and qkey != '' group by qkey) g join ws_ev e on e.rowid = g.last order by g.n desc, g.last" $p
+    | each {|r| $r | update more ($r.more == 1) })
+  let totals = (q "select sum(kind = 'pageview') as views, count(distinct visitor) as visitors from ws_ev where site = :s and day = :d" $p | get 0)
+  let latest = (q "select max(ts) as t from ws_ev where site = :s and kind = 'pageview'" {s: $site} | get 0.t | default 0)
+
+  {
+    updated: $id
+    today: {
+      day: $day
+      views: ($totals.views | default 0)
+      visitors: $totals.visitors
+      clicks: (total $targets)
+      paths: (do $titled ($paths | first 20))
+      articles: $articles
+      attention: $attended
+      teasers: $teasers
+      modules: $modules
+      titles: $tl
+      refs: (top $site $day ref 10)
+      devices: (top $site $day device 3)
+      browsers: (top $site $day browser 6)
+      systems: (top $site $day system 6)
+      types: (top $site $day type 6)
+      click_targets: ($targets | first 6)
+      clicks_from: (do $titled ($clicks_from | first 6))
+      prints: (total $prints)
+      prints_from: (do $titled ($prints | first 6))
+      subscribe_from: (do $titled (top $site $day frm 6 "and path = '/abonnent'"))
+      searches: ($searches | first 25)
+      search_count: ($searches | reduce -f 0 {|r, acc| $acc + $r.n })
+      search_zero: ($searches | where hits == 0 | reduce -f 0 {|r, acc| $acc + $r.n })
+    }
+    recent: (q "select path, ts, ref from ws_ev where site = :s and kind = 'pageview' and ts > :t order by rowid" {s: $site, t: ($latest - 3600)})
+    feed: (q "select path, title, ref, device, ts from ws_ev where site = :s and kind = 'pageview' and ts is not null order by rowid desc limit 15" {s: $site})
+    history: $hist
+  }
+}
+
+{
+  run: {||
+    let only = (open ($HERE | path join "config.nuon") | get sites | items {|id, s| {id: $id, only: ($s | get -o attention)} }
+      | reduce -f {} {|r, acc| $acc | insert $r.id $r.only })
+    setup
+    mut cursor = ""
+    mut live = false
+    mut written = 0
+    mut dirty: list<string> = []
+    # Per site: {day, rows} of the last history made, made again when the
+    # site's today moves or a late event lands on a closed day.
+    mut hist = {}
+    mut outs = {}
+    loop {
+      try {
+        let batch = (if $cursor == "" {
+          .cat -T "webstat.*" --limit $BATCH
+        } else {
+          .cat -T "webstat.*" --after $cursor --limit $BATCH
+        })
+        for f in $batch {
+          let r = (store $f)
+          if $r != null {
+            $dirty = ($dirty | append $r.site | uniq)
+            let h = ($hist | get -o $r.site)
+            if $h != null and $r.day != $h.day { $hist = ($hist | reject $r.site) }
+          }
+        }
+        if ($batch | is-not-empty) { $cursor = ($batch | last | get id) }
+        let caught_up = ($batch | length) < $BATCH
+        # The first time it has caught up is the end of the replay.
+        if $caught_up and not $live { $live = true }
+        let now = ((date now | into int) // 1_000_000_000)
+        if $live and ($dirty | is-not-empty) and ($caught_up or $now - $written >= 1) {
+          for site in $dirty {
+            let day = (q "select max(day) as d from ws_ev where site = :s" {s: $site} | get 0.d)
+            let h = ($hist | get -o $site)
+            let rows = (if $h != null and $h.day == $day { $h.rows } else {
+              q "delete from ws_ev where site = :s and day < date(:d, '-31 day')" {s: $site, d: $day} | ignore
+              q "delete from ws_seen where site = :s and day < date(:d, '-31 day')" {s: $site, d: $day} | ignore
+              history $site $day
+            })
+            $hist = ($hist | upsert $site {day: $day, rows: $rows})
+            $outs = ($outs | upsert $site (summarize $site $cursor $rows ($only | get -o $site)))
+          }
+          "" | .append webstat-stats.out --ttl "last:1" --meta {updated: $cursor, seen: $cursor, sites: $outs} | ignore
+          $dirty = []
+          $written = $now
+        }
+        if $caught_up { sleep 1sec }
+      } catch {|e|
+        print -e $"webstat-stats: ($e.msg)"
+        sleep 5sec
+      }
+    }
+  }
+}

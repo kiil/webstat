@@ -21,12 +21,12 @@
 # agent and a salt that lives in memory for one day, so a visitor can be
 # counted once a day and never followed across days.
 #
-# The actor in actors/stats.nu folds the events into today's figures and a
-# history per day for each site; the service in services/alerts.nu pushes
+# The service in services/stats.nu keeps the events in SQLite and makes
+# today's figures and a history per day for each site from them; the service in services/alerts.nu pushes
 # the morning report and articles taking off to the app. The page shows every site side by side
 # (the overview), or one site with `?site=`, and is live: Datastar opens
 # GET /updates, which sends the board as it stands and then a new board
-# every time the actor writes. public/ makes the page an installable app.
+# every time the stats service writes. public/ makes the page an installable app.
 
 use http-nu/router *
 use http-nu/datastar *
@@ -69,19 +69,23 @@ def internal-ip [ip: string]: nothing -> bool {
 const BOT = '(?i)bot|crawl|spider|slurp|externalhit|externalagent|curl|python|wget|headless|monitor|preview|scan|http|java|okhttp|axios|feed|rss|lighthouse|semrush|ahrefs|gpt|claude|perplexity|bytespider|petal|yandex|baidu'
 
 try {
-  # The actor sees nothing outside its `run`, so the sites' attention
-  # patterns are written into it.
-  let only = (open $CONFIG | get sites | items {|id, s| {id: $id, only: ($s | get -o attention)} } | where only != null
-    | reduce -f {} {|r, acc| $acc | insert $r.id $r.only })
-  (open --raw ($HERE | path join "actors" "stats.nu"))
-  | str replace "let attention_only = {}" $"let attention_only = ($only | to json --raw)"
-  | str replace "# @attention-of" (open --raw ($HERE | path join "attention.nu") | str replace "export def" "def")
-  | .append xs.actor.webstat-stats.create --ttl "last:1" | ignore
+  # The stats service keeps the events in SQLite and reads the store in
+  # batches (services/stats.nu); it reads attention.nu and config.nuon from
+  # this checkout.
+  ($"const HERE = '($HERE)'\n" + (open --raw ($HERE | path join "services" "stats.nu")))
+  | .append xs.service.webstat-stats.create --ttl "last:1" | ignore
+  # It replaces the actor of the same name, which a burst could stop; a
+  # store that still has the actor gets it terminated once.
+  let actor = (try { .last xs.actor.webstat-stats.create } catch { null })
+  let term = (try { .last xs.actor.webstat-stats.term } catch { null })
+  if $actor != null and ($term == null or $term.id < $actor.id) {
+    "" | .append xs.actor.webstat-stats.term | ignore
+  }
   # The service imports lib.nu and reads config.nuon from this checkout.
   ($"const HERE = '($HERE)'\n" + (open --raw ($HERE | path join "services" "alerts.nu")))
   | .append xs.service.webstat-alerts.create --ttl "last:1" | ignore
 } catch {|e|
-  print -e $"webstat: could not register the actor and service \(($e.msg)\)"
+  print -e $"webstat: could not register the services \(($e.msg)\)"
 }
 
 def settings []: nothing -> record { open $CONFIG }
@@ -136,6 +140,30 @@ def salt [day: string]: nothing -> string {
   } else {
     $found | first | get salt
   }
+}
+
+# When a keyed collector says the hit happened (X-Webstat-At, unix seconds),
+# for a hit it queued while webstat did not answer; null otherwise. Up to a
+# week back and never in the future.
+def sent-at [req: record, keyed: bool]: nothing -> any {
+  if not $keyed { return null }
+  let at = (try { $req.headers | get -o x-webstat-at | default "" | into int } catch { null })
+  let now = (now-seconds)
+  if $at != null and $at <= $now and $now - $at <= 7 * 86400 { $at } else { null }
+}
+
+# True when this hit id (X-Webstat-Id from a collector) has arrived before;
+# records it otherwise. Kept in http-nu's in-memory stor for two days, so a
+# restart forgets them: a resend that crosses a restart can count twice.
+def seen-before [id: string]: nothing -> bool {
+  if $id !~ '^[A-Za-z0-9-]{8,64}$' { return false }
+  let db = (stor open)
+  $db | query db "create table if not exists webstat_hid (id text primary key, ts integer)" | ignore
+  let now = (now-seconds)
+  if ($db | query db "select 1 from webstat_hid where id = :i" -p {i: $id} | is-not-empty) { return true }
+  $db | query db "insert into webstat_hid (id, ts) values (:i, :t)" -p {i: $id, t: $now} | ignore
+  if ($now mod 100) == 0 { $db | query db "delete from webstat_hid where ts < :t" -p {t: ($now - 2 * 86400)} | ignore }
+  false
 }
 
 # Browser and system from the user agent, coarse enough to say nothing about
@@ -276,7 +304,7 @@ def report []: any -> any {
   }
 }
 
-# One site's figures from the actor's latest summary, or null.
+# One site's figures from the stats service's latest summary, or null.
 def stats [site: string]: nothing -> any {
   try { (.last webstat-stats.out).meta | get -o sites | get -o $site } catch { null }
 }
@@ -364,7 +392,7 @@ def visual-data [site: string]: nothing -> record {
     }
   }
   let views = (do $metas "pageview" | group-by path)
-  # The latest leave of each page view, as the stats actor keeps them.
+  # The latest leave of each page view, as the stats service counts them.
   let leaves = (do $metas "leave" | where {|m| ($m | get -o view) != null and ($m | get -o rest) != null }
     | reduce -f {} {|m, acc| $acc | upsert $m.view $m } | values | group-by path)
   let stories = ($leaves | items {|path, ls|
@@ -411,12 +439,19 @@ def board [site: any]: nothing -> string {
       } else if $r == null or $ua == "" or ($ua =~ $BOT) or ($req.headers | get -o sec-purpose | default "" | str contains "prefetch") {
         # Nothing worth storing; answer as if it were, so nothing retries.
         "" | status 204 $cors
+      } else if $keyed and (seen-before ($req.headers | get -o x-webstat-id | default "")) {
+        # A collector sending again what already arrived (its first try
+        # timed out after webstat had stored it).
+        "" | status 204 $cors
       } else {
-        let day = (today)
-        let stamp = {day: $day, ts: (now-seconds)}
+        # A collector's queue sends a hit late with the time it happened.
+        let at = (sent-at $req $keyed)
+        let day = ($at | default (now-seconds) | into datetime --format '%s' | date to-timezone Europe/Copenhagen | format date "%Y-%m-%d")
+        let stamp = {day: $day, ts: ($at | default (now-seconds))}
         let meta = (if $r.kind == "pageview" {
           let ip = (client-ip $req $keyed)
-          let visitor = (if (internal-ip $ip) { null } else { $"(salt $day)|($ip)|($ua)" | hash sha256 | str substring 0..15 })
+          # Only today's salt exists, so a late view from an earlier day has no visitor.
+          let visitor = (if (internal-ip $ip) or $day != (today) { null } else { $"(salt $day)|($ip)|($ua)" | hash sha256 | str substring 0..15 })
           $r.meta | merge (agent $ua) | merge $stamp | merge {visitor: $visitor}
         } else {
           $r.meta | merge $stamp
@@ -495,16 +530,17 @@ def board [site: any]: nothing -> string {
 
     (route {method: "GET", path: "/health"} {|req ctx| "ok" })
 
-    # The actor's and service's lifecycle frames (active, inactive with the
-    # error, replaced ...) and how far the actor has got, to see why the
-    # figures stop moving while /hit still answers.
+    # The stats and alerts services' lifecycle frames (active, invalid with
+    # the error, replaced ...) and how far the stats have got (`last_out` is
+    # the id of the last event folded into them), to see why the figures stop
+    # moving while /hit still answers.
     (route {method: "GET", path: "/api/actor"} {|req ctx|
       let lifecycle = {|pattern| .cat -T $pattern | last 15 | each {|f| {topic: $f.topic, id: $f.id, meta: ($f.meta? | default {})} } }
       let last_event = (try { .cat -T "webstat.*" | last 1 | get -o 0 } catch { null })
       {
-        actor: (do $lifecycle "xs.actor.webstat-stats.*")
+        stats: (do $lifecycle "xs.service.webstat-stats.*")
         service: (do $lifecycle "xs.service.webstat-alerts.*")
-        last_out: (try { (.last webstat-stats.out).meta.updated? } catch { null })
+        last_out: (try { (.last webstat-stats.out).meta.seen? } catch { null })
         last_event: (if $last_event == null { null } else { {topic: $last_event.topic, id: $last_event.id} })
       } | to json | metadata set --content-type "application/json"
     })
