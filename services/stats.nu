@@ -1,7 +1,7 @@
 # Today's figures and history per site, written to `webstat-stats.out`
 # (ttl last:1, `sites.<site>`), so the dashboard reads one frame. serve.nu
 # registers this as xs.service.webstat-stats and puts
-# `const HERE = '<checkout>'` in front of it.
+# `const HERE = '<checkout>'` and `const BUILD = '<uuid>'` in front of it.
 #
 # The events are kept in SQLite (http-nu's in-memory `stor`), one row each,
 # and the figures are SQL over today's rows. Until 2026-11-15 they were a
@@ -9,7 +9,7 @@
 # day; an insert costs a few microseconds and a summary a few milliseconds,
 # however busy the day. The store stays the only truth: the tables are a
 # cache, dropped and filled again from the first frame each time the service
-# starts.
+# starts, from 32 days back.
 #
 # It reads the store in batches with `.cat --after <cursor>`, never through a
 # live subscription, which a burst of hits overran when this was an xs actor
@@ -30,6 +30,39 @@ const KINDS = [pageview read leave click teasers tclick search]
 const COLS = [id site day kind ts path view title ref device browser system type visitor frm depth seconds target mod pos q qkey hits more extra]
 
 def db []: nothing -> any { stor open }
+
+# The smallest frame id at a time (unix ms). xs ids are scru128: a 128-bit
+# number in 25 base-36 characters whose top 48 bits are the time in
+# milliseconds, so ids sort in time order and `.cat --after` this id skips
+# every frame from before it. The number is ms * 2^80, made digit by digit
+# because Nushell's integers have 64 bits.
+def id-at [ms: int]: nothing -> string {
+  let chars = ("0123456789abcdefghijklmnopqrstuvwxyz" | split chars)
+  # Base-36 digits, least significant first.
+  mut d = []
+  mut n = $ms
+  while $n > 0 { $d = ($d | append ($n mod 36)); $n = $n // 36 }
+  for _ in 1..80 {
+    mut carry = 0
+    mut next = []
+    for x in $d {
+      let v = $x * 2 + $carry
+      $next = ($next | append ($v mod 36))
+      $carry = $v // 36
+    }
+    if $carry > 0 { $next = ($next | append $carry) }
+    $d = $next
+  }
+  let pad = (25 - ($d | length))
+  ($d | reverse | each {|x| $chars | get $x } | str join) | fill -a right -c "0" -w 25
+}
+
+# The BUILD stamp of the newest create of this service, or "".
+def newest-build []: nothing -> string {
+  try {
+    .cas (.last xs.service.webstat-stats.create).hash | lines | first 2 | parse "const BUILD = '{b}'" | get -o 0.b | default ""
+  } catch { "" }
+}
 
 def q [sql: string, params: record = {}]: nothing -> list {
   db | query db $sql -p $params
@@ -271,7 +304,9 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     let only = (open ($HERE | path join "config.nuon") | get sites | items {|id, s| {id: $id, only: ($s | get -o attention)} }
       | reduce -f {} {|r, acc| $acc | insert $r.id $r.only })
     setup
-    mut cursor = ""
+    # Only the last 32 days are read: older rows would be deleted at once,
+    # and reading a year of frames made a restart take minutes.
+    mut cursor = (id-at (((date now | into int) // 1_000_000) - 32 * 86_400_000))
     mut live = false
     mut written = 0
     mut dirty: list<string> = []
@@ -279,13 +314,31 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
     # site's today moves or a late event lands on a closed day.
     mut hist = {}
     mut outs = {}
+    mut asked = false
     loop {
-      try {
-        let batch = (if $cursor == "" {
-          .cat -T "webstat.*" --limit $BATCH
-        } else {
-          .cat -T "webstat.*" --after $cursor --limit $BATCH
-        })
+      # xs starts a service from the create that was there when the store
+      # opened, and a create serve.nu appends while the server starts does
+      # not replace it (seen 2026-11-15): every deploy ran the version
+      # before. Ending the service does not help either, since xs restarts
+      # it from the same create. A create appended while it runs does
+      # replace it, so a service whose BUILD stamp is not the newest
+      # create's appends that create once more, and xs swaps it in.
+      if not $asked and (newest-build) not-in [$BUILD ""] {
+        try { .cas (.last xs.service.webstat-stats.create).hash | .append xs.service.webstat-stats.create --ttl "last:1" | ignore }
+        $asked = true
+      }
+      # The pause comes back from the try and is slept outside it: xs stops a
+      # service by interrupting it, and a catch around the sleep swallowed
+      # the interrupt, so a new version was never started (2026-11-15).
+      let pause = (try {
+        # An id is made when a hit arrives and the frame is written a moment
+        # later, so under a burst a frame with a smaller id can land after a
+        # read has passed it, and `--after` would never see it (11 of 18,000
+        # in a test, 2026-11-15). Frames younger than two seconds are left
+        # for the next pass.
+        let read = (.cat -T "webstat.*" --after $cursor --limit $BATCH)
+        let horizon = (id-at (((date now | into int) // 1_000_000) - 2000))
+        let batch = ($read | where id < $horizon)
         for f in $batch {
           let r = (store $f)
           if $r != null {
@@ -295,7 +348,7 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
           }
         }
         if ($batch | is-not-empty) { $cursor = ($batch | last | get id) }
-        let caught_up = ($batch | length) < $BATCH
+        let caught_up = ($read | length) < $BATCH or ($batch | is-empty)
         # The first time it has caught up is the end of the replay.
         if $caught_up and not $live { $live = true }
         let now = ((date now | into int) // 1_000_000_000)
@@ -315,11 +368,14 @@ def summarize [site: string, id: string, hist: list, only: any]: nothing -> reco
           $dirty = []
           $written = $now
         }
-        if $caught_up { sleep 1sec }
+        if $caught_up { 1sec } else { 0sec }
       } catch {|e|
+        # An interrupt is xs stopping the service: let it end.
+        if ($e.msg | str lowercase | str contains "interrupt") { error make {msg: $e.msg} }
         print -e $"webstat-stats: ($e.msg)"
-        sleep 5sec
-      }
+        5sec
+      })
+      sleep $pause
     }
   }
 }

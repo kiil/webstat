@@ -236,16 +236,30 @@ figures stood still until a restart. Now:
   the dashboard, `/api/stats` and the alerts read it unchanged (checked side
   by side on the same 3,000 mixed events: equal except the order of ties).
 - **The tables are a cache.** The store is the truth: on start the service
-  drops the tables and reads every frame again (about 1,300 a second), and
-  until it has caught up the dashboard shows the last summary written. Rows
+  drops the tables and reads the last 32 days again (from an id computed
+  from the time: scru128 ids carry the time in their top 48 bits). Rows
   older than 31 days before a site's today are deleted; the history shows 30
   days. A late event on a closed day now counts in that day's history in
   full, where the fold only added its page views.
+- **Frames younger than two seconds wait for the next pass.** A hit gets its
+  id when it arrives and is written a moment later, so under a burst a frame
+  with a smaller id could land after a read had passed it: 11 of 18,000 were
+  never counted in one test. With the margin, 66,000 of 66,000 were.
+- **Each deploy swaps itself in.** xs starts a service from the create that
+  was in the store when it opened, and the create serve.nu appends while the
+  server starts does not replace it, so every deploy ran the version before
+  (and ending the service only restarts the same create). serve.nu stamps
+  each registration with `BUILD`; a running service that finds a newer stamp
+  appends that create once more, and xs replaces it. The loop sleeps outside
+  its `try` and lets an interrupt through, or xs could not stop it.
 
-Tested with 18,000 hits in four seconds: the figures were complete three
-seconds later (with the actor they stopped; with the batch fold they took
-two minutes). serve.nu terminates the old actor once in a store that still
-has it.
+Tested with 66,000 hits in bursts of 15,000 at 100 concurrent: every one
+counted, the figures complete two to three seconds after the last hit. A
+restart over those 66,000 frames had fresh figures after 12 seconds. Reading
+frames is not what takes the time (`xs cat` gives 18,000 in 0.05 s, `.cat`
+inside a service in 47 ms); turning each into a row in Nushell is, about
+150 µs a frame. The CAS holds nothing: every hit is appended with an empty
+body and its data in meta.
 
 - **The collector queues** what webstat did not take (`sites/docujai/nyt.php`):
   no answer or a 5xx puts the hit in `~/.webstat-queue` with the time it

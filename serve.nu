@@ -72,7 +72,7 @@ try {
   # The stats service keeps the events in SQLite and reads the store in
   # batches (services/stats.nu); it reads attention.nu and config.nuon from
   # this checkout.
-  ($"const HERE = '($HERE)'\n" + (open --raw ($HERE | path join "services" "stats.nu")))
+  ($"const HERE = '($HERE)'\nconst BUILD = '(random uuid)'\n" + (open --raw ($HERE | path join "services" "stats.nu")))
   | .append xs.service.webstat-stats.create --ttl "last:1" | ignore
   # It replaces the actor of the same name, which a burst could stop; a
   # store that still has the actor gets it terminated once.
