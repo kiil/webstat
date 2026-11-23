@@ -32,6 +32,7 @@
       spike: 4
       clicks: "Downloads"
       prints: "Udskriv som PDF"
+      attention: "^/opslag/"
     }
     climate: {
       origins: ["https://www.climate-encyclopedia.com" "https://climate-encyclopedia.com"]
@@ -40,6 +41,7 @@
       spike: 4
       clicks: "Downloads"
       prints: "Udskriv som PDF"
+      attention: "^/"
     }
     docujai: {
       origins: ["https://docujai.com" "https://www.docujai.com"]
