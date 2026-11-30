@@ -540,6 +540,30 @@ let ORIGINS = (open $CONFIG | get sites | items {|id, s| $s.origins | each {|o| 
 
     (route {method: "GET", path: "/health"} {|req ctx| "ok" })
 
+    # Every referrer a site's page views have had since the first, with the
+    # first and last time it was seen: how campaign links (?fra=…) did over
+    # the whole campaign, where /api/stats only has today. A full read of the
+    # site's page views, so only for sites that set `campaigns: true`.
+    (route {method: "GET", path: "/api/refs"} {|req ctx|
+      let site = (site-asked $req)
+      if not (sites | get $site | get -o campaigns | default false) {
+        {error: "campaigns are not on for this site"} | to json | metadata set --content-type "application/json" | status 404
+      } else {
+        .cat -T $"webstat.($site).pageview"
+        | each {|f| {ref: ($f.meta.ref? | default ""), ts: $f.meta.ts?} }
+        | where ref != ""
+        | group-by ref
+        | items {|ref, rows| {
+            ref: $ref
+            views: ($rows | length)
+            first: ($rows | get ts | math min)
+            last: ($rows | get ts | math max)
+          } }
+        | sort-by last --reverse
+        | to json | metadata set --content-type "application/json"
+      }
+    })
+
     # The stats and alerts services' lifecycle frames (active, invalid with
     # the error, replaced ...) and how far the stats have got (`last_out` is
     # the id of the last event folded into them), to see why the figures stop

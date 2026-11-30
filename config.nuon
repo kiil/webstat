@@ -56,6 +56,8 @@
       name: "De svære julegåder"
       spike: 3
       clicks: "Kom indenfor"
+      # /api/refs: every referrer since the first view, for the ?fra= links.
+      campaigns: true
     }
     kiils: {
       origins: ["https://www.kiils.dk" "https://kiils.dk"]
