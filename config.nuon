@@ -50,6 +50,13 @@
       spike: 3
       clicks: "Kontaktklik"
     }
+    julekalender: {
+      origins: ["https://julekalender.kiil.cross.stream"]
+      base: "https://julekalender.kiil.cross.stream"
+      name: "De svære julegåder"
+      spike: 3
+      clicks: "Kom indenfor"
+    }
     kiils: {
       origins: ["https://www.kiils.dk" "https://kiils.dk"]
       base: "https://www.kiils.dk"
